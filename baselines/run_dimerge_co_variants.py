@@ -8,7 +8,7 @@ Implements the DiMergeCo algorithm (random block partitioning + local co-cluster
 
 Usage:
     python run_dimerge_co_variants.py --dataset classic4 --methods SCC-Dhillon,FNMF
-    python run_dimerge_co_variants.py --dataset rcv1 --methods SCC-Dhillon,FNMF,NBVD
+    python run_dimerge_co_variants.py --dataset rcv1 --methods SCC-Dhillon,SpectralCC
     python run_dimerge_co_variants.py --dataset classic4 --methods all
 """
 
@@ -29,7 +29,7 @@ from sklearn.cluster import KMeans
 # ── Paths ─────────────────────────────────────────────────────────────────────
 
 BASELINES_DIR = Path(__file__).parent
-# NMTFcoclust, nonnegfac-python, coclust_shim live in big-cocluster-paper/baselines
+# Set DIMERGE_DEPS_DIR to the directory containing NMTFcoclust and coclust_shim.
 DEPS_DIR = Path(os.environ.get("DIMERGE_DEPS_DIR",
                                 "/home/jie/big-cocluster-paper/baselines"))
 DATA_DIR = Path("/home/jie/fast_cocluster/data")
@@ -53,6 +53,8 @@ def _patch_sklearn_compat():
 def _setup_nmtfcoclust_imports():
     """Create fake coclust-like package structure for NMTFcoclust models."""
     _patch_sklearn_compat()
+    if str(DEPS_DIR) not in sys.path:
+        sys.path.insert(0, str(DEPS_DIR))
     import coclust_shim
 
     nmtfcoclust_dir = DEPS_DIR / "NMTFcoclust"
@@ -82,13 +84,10 @@ def _setup_nmtfcoclust_imports():
     sys.modules["_nmtf_parent.io"] = io_pkg
     sys.modules["_nmtf_parent.io.input_checking"] = input_checking_mod
 
-    if str(DEPS_DIR) not in sys.path:
-        sys.path.insert(0, str(DEPS_DIR))
-
     return models_dir
 
 
-def _load_nmtfcoclust_model(model_filename, class_name):
+def _load_nmtfcoclust_model(model_filename, class_name, seed):
     """Load a NMTFcoclust model class by patching its module's package."""
     import importlib.util
 
@@ -114,6 +113,8 @@ def _load_nmtfcoclust_model(model_filename, class_name):
     sys.modules[spec.name] = mod
     code = compile(source, str(filepath), "exec")
     exec(code, mod.__dict__)
+    # These models import rand directly and use it even with random_state set.
+    mod.rand = np.random.RandomState(seed).rand
     return getattr(mod, class_name)
 
 
@@ -185,6 +186,11 @@ class DiMergeCo:
         """
         t0 = time.time()
 
+        if sparse.issparse(X) and any(
+            self.atom_fn is info["fn"] and not info["sparse"] for info in ATOM_METHODS.values()
+        ):
+            raise ValueError("This atom method does not support sparse input")
+
         n_rows, n_cols = X.shape
         row_indices = np.arange(n_rows)
         col_indices = np.arange(n_cols)
@@ -199,19 +205,16 @@ class DiMergeCo:
             row_groups = random_split(row_indices, self.m_blocks, rng_rows)
             col_groups = random_split(col_indices, self.n_blocks, rng_cols)
 
-            for rg, cg in product(row_groups, col_groups):
+            for block, (rg, cg) in enumerate(product(row_groups, col_groups)):
                 if len(rg) == 0 or len(cg) == 0:
                     continue
 
-                # Extract sub-matrix
-                if sparse.issparse(X):
-                    X_sub = X[np.ix_(rg, cg)]
-                else:
-                    X_sub = X[np.ix_(rg, cg)]
+                X_sub = X[np.ix_(rg, cg)]
 
                 # Run atom co-clusterer
                 try:
-                    local_labels = self.atom_fn(X_sub, self.k, seed=t)
+                    atom_seed = int(np.random.SeedSequence([seed, t, block]).generate_state(1)[0])
+                    local_labels = self.atom_fn(X_sub, self.k, seed=atom_seed)
                 except Exception as e:
                     print(f"    [warn] atom failed on block "
                           f"({len(rg)}x{len(cg)}), iter {t}: {e}")
@@ -248,10 +251,8 @@ class DiMergeCo:
         print(f"    Membership matrix: {M.shape}, nnz={M.nnz}")
 
         # K-means on membership matrix -> final labels
-        # Convert to dense for k-means (membership matrices are typically small)
-        M_dense = M.toarray()
         km = KMeans(n_clusters=self.k, n_init=10, random_state=seed)
-        row_labels = km.fit_predict(M_dense)
+        row_labels = km.fit_predict(M if sparse.issparse(X) else M.toarray())
 
         elapsed = time.time() - t0
         return row_labels, elapsed
@@ -286,7 +287,8 @@ def atom_scc_dhillon(X_sub, k, seed=0):
     if n_svs < 1:
         return np.zeros(X_sp.shape[0], dtype=int)
 
-    U, s, Vt = svds(An, k=n_svs)
+    initial = np.random.default_rng(seed).uniform(-1, 1, min(An.shape))
+    U, s, Vt = svds(An, k=n_svs, v0=initial)
     V = Vt.T
 
     Z = np.vstack([U, V])
@@ -301,11 +303,18 @@ def atom_spectralcc(X_sub, k, seed=0):
     """sklearn SpectralCoclustering — uses ceil(log2(k)) SVs."""
     from sklearn.cluster import SpectralCoclustering
     from scipy.sparse import csr_matrix
+    from scipy.sparse.linalg import svds
 
-    X_sp = csr_matrix(X_sub) if not sparse.issparse(X_sub) else csr_matrix(X_sub)
+    class SeededSpectralCC(SpectralCoclustering):
+        def _svd(self, array, n_components, n_discard):
+            # sklearn's ARPACK path omits the model seed on the svds call.
+            rng = np.random.default_rng(self.random_state)
+            initial = rng.uniform(-1, 1, min(array.shape))
+            u, _, vt = svds(array, k=n_components, ncv=self.n_svd_vecs, v0=initial)
+            return u[:, n_discard:], vt[n_discard:].T
 
-    model = SpectralCoclustering(n_clusters=k, random_state=seed,
-                                 svd_method='arpack')
+    X_sp = csr_matrix(X_sub)
+    model = SeededSpectralCC(n_clusters=k, random_state=seed, svd_method='arpack')
     try:
         model.fit(X_sp)
         return model.row_labels_
@@ -314,10 +323,16 @@ def atom_spectralcc(X_sub, k, seed=0):
         return atom_scc_dhillon(X_sub, k, seed)
 
 
+def _dense_input(X_sub):
+    if sparse.issparse(X_sub):
+        raise ValueError("Dense-only atom cannot process a sparse block")
+    return np.asarray(X_sub)
+
+
 def atom_nbvd(X_sub, k, seed=0):
     """NBVD = NMTF (Long 2005)."""
-    NBVD = _load_nmtfcoclust_model("NMTFcoclust_NBVD.py", "NBVD")
-    X_dense = X_sub.toarray() if sparse.issparse(X_sub) else np.asarray(X_sub)
+    X_dense = _dense_input(X_sub)
+    NBVD = _load_nmtfcoclust_model("NMTFcoclust_NBVD.py", "NBVD", seed)
     model = NBVD(n_row_clusters=k, n_col_clusters=k,
                  max_iter=100, n_init=1, tol=1e-9, random_state=seed)
     model.fit(X_dense)
@@ -326,8 +341,8 @@ def atom_nbvd(X_sub, k, seed=0):
 
 def atom_onm3f(X_sub, k, seed=0):
     """ONM3F = ONMTF with Lagrange multipliers (Ding 2006)."""
-    ONM3F = _load_nmtfcoclust_model("NMTFcoclust_ONM3F.py", "ONM3F")
-    X_dense = X_sub.toarray() if sparse.issparse(X_sub) else np.asarray(X_sub)
+    X_dense = _dense_input(X_sub)
+    ONM3F = _load_nmtfcoclust_model("NMTFcoclust_ONM3F.py", "ONM3F", seed)
     model = ONM3F(n_row_clusters=k, n_col_clusters=k,
                   max_iter=100, n_init=1, tol=1e-9, random_state=seed)
     model.fit(X_dense)
@@ -336,8 +351,8 @@ def atom_onm3f(X_sub, k, seed=0):
 
 def atom_onmtf(X_sub, k, seed=0):
     """ONMTF (Yoo 2010)."""
-    ONMTF = _load_nmtfcoclust_model("NMTFcoclust_ONMTF.py", "ONMTF")
-    X_dense = X_sub.toarray() if sparse.issparse(X_sub) else np.asarray(X_sub)
+    X_dense = _dense_input(X_sub)
+    ONMTF = _load_nmtfcoclust_model("NMTFcoclust_ONMTF.py", "ONMTF", seed)
     model = ONMTF(n_row_clusters=k, n_col_clusters=k,
                   max_iter=100, n_init=1, tol=1e-9, random_state=seed)
     model.fit(X_dense)
@@ -346,8 +361,8 @@ def atom_onmtf(X_sub, k, seed=0):
 
 def atom_pnmtf(X_sub, k, seed=0):
     """Penalized NMTF (Wang 2017)."""
-    PNMTF = _load_nmtfcoclust_model("NMTFcoclust_PNMTF.py", "PNMTF")
-    X_dense = X_sub.toarray() if sparse.issparse(X_sub) else np.asarray(X_sub)
+    X_dense = _dense_input(X_sub)
+    PNMTF = _load_nmtfcoclust_model("NMTFcoclust_PNMTF.py", "PNMTF", seed)
     model = PNMTF(n_row_clusters=k, n_col_clusters=k,
                   tau=0.5, eta=0.5, gamma=0.1,
                   max_iter=100, n_init=1, tol=1e-9, random_state=seed)
@@ -357,15 +372,18 @@ def atom_pnmtf(X_sub, k, seed=0):
 
 def atom_fnmf(X_sub, k, seed=0):
     """Fast NMF (Kim & Park 2011) via ANLS-BPP. Row labels via argmax(W)."""
+    X_dense = _dense_input(X_sub)
     nonnegfac_dir = DEPS_DIR / "nonnegfac-python"
+    if not nonnegfac_dir.is_dir():
+        nonnegfac_dir = DEPS_DIR
     if str(nonnegfac_dir) not in sys.path:
         sys.path.insert(0, str(nonnegfac_dir))
     from nonnegfac.nmf import NMF_ANLS_BLOCKPIVOT
 
-    X_dense = X_sub.toarray() if sparse.issparse(X_sub) else np.asarray(X_sub)
-    np.random.seed(seed)
+    rng = np.random.RandomState(seed)
+    init = (rng.rand(X_dense.shape[0], k), rng.rand(X_dense.shape[1], k))
     solver = NMF_ANLS_BLOCKPIVOT(default_max_iter=100)
-    W, H, info = solver.run(X_dense, k, verbose=-1)
+    W, H, info = solver.run(X_dense, k, init=init, verbose=-1)
     return np.argmax(W, axis=1)
 
 
@@ -468,7 +486,7 @@ def main():
                         choices=["classic4", "rcv1"],
                         help="Dataset to evaluate on")
     parser.add_argument("--methods", type=str, default="all",
-                        help="Comma-separated atom methods, or 'all'")
+                        help="Comma-separated atom methods, or 'all'. RCV1 skips dense-only methods.")
     parser.add_argument("--seeds", type=str, default="0,1,2,3,4,5,6,7,8,9",
                         help="Comma-separated random seeds (default: 0-9)")
     parser.add_argument("--n-clusters", type=int, default=4,
@@ -494,6 +512,14 @@ def main():
         if m not in ATOM_METHODS:
             print(f"Unknown method: {m}. Available: {list(ATOM_METHODS.keys())}")
             sys.exit(1)
+
+    if args.dataset == "rcv1":
+        skipped = [m for m in methods if not ATOM_METHODS[m]["sparse"]]
+        if skipped:
+            print(f"Skipping dense-only methods for sparse RCV1: {', '.join(skipped)}", file=sys.stderr)
+        methods = [m for m in methods if ATOM_METHODS[m]["sparse"]]
+        if not methods:
+            parser.error("RCV1 requires a sparse method (SCC-Dhillon or SpectralCC)")
 
     # Load data
     print("=" * 70)
